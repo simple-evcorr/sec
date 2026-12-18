@@ -1,6 +1,6 @@
 #!/usr/bin/perl -w
 #
-# SEC (Simple Event Correlator) 2.9.4 - sec
+# SEC (Simple Event Correlator) 2.9.5 - sec
 # Copyright (C) 2000-2026 Risto Vaarandi
 #
 # This program is free software; you can redistribute it and/or
@@ -183,7 +183,7 @@ $WIN32 = ($^O =~ /win/i  &&  $^O !~ /cygwin/i  &&  $^O !~ /darwin/i);
 
 # set version and usage variables
 
-$SEC_VERSION = "SEC (Simple Event Correlator) 2.9.4";
+$SEC_VERSION = "SEC (Simple Event Correlator) 2.9.5";
 $SEC_COPYRIGHT = "Copyright (C) 2000-2026 Risto Vaarandi";
 
 $SEC_USAGE = qq!Usage: $0 [options] 
@@ -405,7 +405,7 @@ sub open_logfile {
 
   my($logfile) = $_[0];
 
-  if (open($loghandle, ">>$logfile")) { 
+  if (open($loghandle, ">>", $logfile)) { 
     select($loghandle);
     $| = 1;
     select(STDOUT);
@@ -467,10 +467,13 @@ sub log_msg {
   }
 
   # if call to syslog() fails (e.g., because syslog daemon is going through 
-  # restart), older versions of Sys::Syslog will die, thus we use eval
+  # restart), older versions of Sys::Syslog will die, thus we use eval.
+  # Also, for older versions of Sys::Syslog it is recommended to log
+  # the message through the formatting string "%s", as it offers better
+  # protection against hostile formatting sequences in a tainted message.
 
   if ($syslogopen) { 
-    eval { Sys::Syslog::syslog(SYSLOG_LEVELS->{$level}, $msg) }; 
+    eval { Sys::Syslog::syslog(SYSLOG_LEVELS->{$level}, "%s", $msg) }; 
   }
 
 }
@@ -513,9 +516,11 @@ sub contains_matchvars {
   my($string) = shift @_;
   my($token, $string2, %subst);
  
-  # invoke subst_string() function for the input string and empty match
-  # value hash - if the string contains match variables, they are replaced
-  # with empty strings, and the result is different from the original string
+  # invoke subst_string() for the input string, empty match value hash and
+  # empty pattern match cache - if present, match variables in the input string
+  # are replaced with "", and the result is different from the original string
+
+  %pmatch_cache = ();   # done just in case, as cache should be cleared already
 
   foreach $token (@_) {
     $string2 = $string;
@@ -3751,7 +3756,7 @@ sub read_configfile {
 
   log_msg(LOG_NOTICE, "Reading configuration from $conffile");
 
-  if (!open($fh, $conffile)) {
+  if (!open($fh, "<", $conffile)) {
     log_msg(LOG_ERR, "Can't open configuration file $conffile ($!)");
     return 0;
   }
@@ -8197,10 +8202,43 @@ sub copy_context {
 }
 
 
+# Parameters: par1 - a value retrieved from pattern match cache
+#             par2 - reference to the hash of masking and quoting
+#                    operations which should be applied to par1
+# Action: Masking and quoting operations described in hash par2 are
+#         applied to value par1 and the modified value is returned.
+#         Note that the values of regular match variables have already
+#         gone through masking and quoting in the functions which have
+#         called subst_string() for substituting of these variables. 
+#         As this process has not been applied to values of $:{entry:var} 
+#         variables which are retrieved from pattern match cache in 
+#         subst_string(), masking and quoting is done for the values 
+#         of these variables immediately before substitution.
+
+sub mask_and_quote {
+
+  my($value, $ops) = @_;
+
+  if (!defined($ops)) { return $value; }
+
+  if (exists($ops->{"quote_meta"})) { return quotemeta($value); }
+
+  if (exists($ops->{"mask_dollar"})) { $value =~ s/\$/\$\$/g; }
+
+  if (exists($ops->{"mask_percent"})) { $value =~ s/%/%%/g; }
+
+  return $value;
+
+}
+
+
 # Parameters: par1 - reference to the hash of match variables
 #             par2, par3, .. - strings that will go through
 #                              the substitution procedure
-#             par n - token that special variables start with
+#             par (n-1) - token that special variables start with
+#             par n - reference to a hash of masking and quoting operations 
+#                     for values retrieved from pattern match cache in this 
+#                     function (optional argument)
 # Action: Strings par2, par3, .. will be searched for special variables
 #         (like $0, $1, $2, ..) that will be replaced with corresponding
 #         values from hash par1. If the token symbol is followed by
@@ -8210,8 +8248,22 @@ sub copy_context {
 sub subst_string {
 
   my($subst_ref) = shift @_;
-  my($token) = pop @_;
-  my($token2, $msg);
+  my($last, $ops, $token, $token2, $msg);
+
+  # check the last argument -- if it is 'undef', the caller indicates there
+  # is no hash of masking and quoting operations, and set $ops to undef; 
+  # if it is a hash reference, set $ops to this reference; if it is a defined
+  # value but not a hash reference, it is token and set $ops to 'undef'
+
+  $last = pop @_;
+
+  if (!defined($last) || ref($last) eq "HASH") {
+    $ops = $last;
+    $token = pop @_;
+  } else {
+    $ops = undef;
+    $token = $last;
+  }
 
   $token2 = quotemeta($token);
 
@@ -8240,7 +8292,7 @@ sub subst_string {
       !defined($+)?$token:
           (!defined($4)?(defined($subst_ref->{$+})?$subst_ref->{$+}:""):
             ((exists($pmatch_cache{$4}) && defined($pmatch_cache{$4}->{$+}))?
-              $pmatch_cache{$4}->{$+}:""))/egx;
+              mask_and_quote( $pmatch_cache{$4}->{$+}, $ops ):""))/egx;
     }
   }
 
@@ -8269,7 +8321,7 @@ sub subst_regexp {
     }
   }
 
-  subst_string(\%subst_modified, @_, $token);
+  subst_string(\%subst_modified, @_, $token, { "quote_meta" => 1 });
 
 }
 
@@ -8277,13 +8329,15 @@ sub subst_regexp {
 # Parameters: par1 - reference to the array of replacements
 #             par2 - reference to a context expression
 #             par3 - token that special variables start with
+#             par4 - reference to the hash of masking and quoting operations 
+#                    to process pattern match cache values (optional argument)
 # Action: Context expression par2 will be searched for special variables
 #         (like $1, $2, ..) that will be replaced with 1st, 2nd, .. element
 #         from array par1 
 
 sub subst_context {
 
-  my($subst_ref, $ref, $token) = @_;
+  my($subst_ref, $ref, $token, $ops) = @_;
   my($i, $j);
 
   $i = 0;
@@ -8293,17 +8347,17 @@ sub subst_context {
 
     if ($ref->[$i] == OPERAND || $ref->[$i] == VARSET 
                               || $ref->[$i] == ECODE) {
-      subst_string($subst_ref, $ref->[$i+1], $token);
+      subst_string($subst_ref, $ref->[$i+1], $token, $ops);
       $i += 2;
     } 
 
     elsif ($ref->[$i] == EXPRESSION) {
-      subst_context($subst_ref, $ref->[$i+1], $token);
+      subst_context($subst_ref, $ref->[$i+1], $token, $ops);
       $i += 2;
     }
 
     elsif ($ref->[$i] == CCODE || $ref->[$i] == CCODE2) { 
-      subst_string($subst_ref, @{$ref->[$i+1]}, $token);
+      subst_string($subst_ref, @{$ref->[$i+1]}, $token, $ops);
       $i += 3; 
     }
 
@@ -8319,6 +8373,8 @@ sub subst_context {
 #             par3 - reference to action list
 #             par4 - token that special variables start with
 #             par5 - pointer into the action list
+#             par6 - reference to a hash of masking and quoting operations 
+#                    to process pattern match cache values
 # Action: action from list par3 will be searched for special variables
 #         (like $1, $2, ..) that will be replaced with 1st, 2nd, .. 
 #         element from array par1 or par2; the function will return an offset
@@ -8330,138 +8386,138 @@ sub subst_free { return 2; }
 
 sub subst_two_elem_action {
 
-  my($subst_ref, undef, $actionlist, $token, $i) = @_;
+  my($subst_ref, undef, $actionlist, $token, $i, $ops) = @_;
 
-  subst_string($subst_ref, $actionlist->[$i+1], $token);
+  subst_string($subst_ref, $actionlist->[$i+1], $token, $ops);
   return 2;
 }
 
 sub subst_three_elem_action {
 
-  my($subst_ref, undef, $actionlist, $token, $i) = @_;
+  my($subst_ref, undef, $actionlist, $token, $i, $ops) = @_;
 
-  subst_string($subst_ref, $actionlist->[$i+1], $token);
-  subst_string($subst_ref, $actionlist->[$i+2], $token);
+  subst_string($subst_ref, $actionlist->[$i+1], $token, $ops);
+  subst_string($subst_ref, $actionlist->[$i+2], $token, $ops);
   return 3;
 }
 
 sub subst_four_elem_action {
 
-  my($subst_ref, undef, $actionlist, $token, $i) = @_;
+  my($subst_ref, undef, $actionlist, $token, $i, $ops) = @_;
 
-  subst_string($subst_ref, $actionlist->[$i+1], $token);
-  subst_string($subst_ref, $actionlist->[$i+2], $token);
-  subst_string($subst_ref, $actionlist->[$i+3], $token);
+  subst_string($subst_ref, $actionlist->[$i+1], $token, $ops);
+  subst_string($subst_ref, $actionlist->[$i+2], $token, $ops);
+  subst_string($subst_ref, $actionlist->[$i+3], $token, $ops);
   return 4;
 }
 
 sub subst_cmdexec_spawnexec_action {
 
-  my($subst_ref, undef, $actionlist, $token, $i) = @_;
+  my($subst_ref, undef, $actionlist, $token, $i, $ops) = @_;
 
-  subst_string($subst_ref, @{$actionlist->[$i+1]}, $token);
+  subst_string($subst_ref, @{$actionlist->[$i+1]}, $token, $ops);
   return 2;
 }
 
 sub subst_cspawnexec_pipeexec_reportexec_action {
 
-  my($subst_ref, undef, $actionlist, $token, $i) = @_;
+  my($subst_ref, undef, $actionlist, $token, $i, $ops) = @_;
 
-  subst_string($subst_ref, $actionlist->[$i+1], $token);
-  subst_string($subst_ref, @{$actionlist->[$i+2]}, $token);
+  subst_string($subst_ref, $actionlist->[$i+1], $token, $ops);
+  subst_string($subst_ref, @{$actionlist->[$i+2]}, $token, $ops);
   return 3;
 }
 
 sub subst_create_set_action {
 
-  my($subst_ref, $subst_orig_ref, $actionlist, $token, $i) = @_;
+  my($subst_ref, $subst_orig_ref, $actionlist, $token, $i, $ops) = @_;
 
-  subst_string($subst_ref, $actionlist->[$i+1], $token);
-  subst_string($subst_ref, $actionlist->[$i+2], $token);
-  subst_actionlist($subst_orig_ref, $actionlist->[$i+3], $token);
+  subst_string($subst_ref, $actionlist->[$i+1], $token, $ops);
+  subst_string($subst_ref, $actionlist->[$i+2], $token, $ops);
+  subst_actionlist($subst_orig_ref, $actionlist->[$i+3], $token, $ops);
   return 4;
 }
 
 sub subst_copy_empty_etc_action {
 
-  my($subst_ref, undef, $actionlist, $token, $i) = @_;
+  my($subst_ref, undef, $actionlist, $token, $i, $ops) = @_;
 
-  subst_string($subst_ref, $actionlist->[$i+1], $token);
+  subst_string($subst_ref, $actionlist->[$i+1], $token, $ops);
   return 3;
 }
 
 sub subst_trim_action {
 
-  my($subst_ref, undef, $actionlist, $token, $i) = @_;
+  my($subst_ref, undef, $actionlist, $token, $i, $ops) = @_;
 
-  subst_string($subst_ref, $actionlist->[$i+1], $token);
-  subst_string($subst_ref, $actionlist->[$i+2], $token);
+  subst_string($subst_ref, $actionlist->[$i+1], $token, $ops);
+  subst_string($subst_ref, $actionlist->[$i+2], $token, $ops);
   return 4;
 }
 
 sub subst_event_assign_etc_action {
 
-  my($subst_ref, undef, $actionlist, $token, $i) = @_;
+  my($subst_ref, undef, $actionlist, $token, $i, $ops) = @_;
 
-  subst_string($subst_ref, $actionlist->[$i+2], $token);
+  subst_string($subst_ref, $actionlist->[$i+2], $token, $ops);
   return 3;
 }
 
 sub subst_reset_action {
 
-  my($subst_ref, undef, $actionlist, $token, $i) = @_;
+  my($subst_ref, undef, $actionlist, $token, $i, $ops) = @_;
 
-  subst_string($subst_ref, $actionlist->[$i+3], $token);
+  subst_string($subst_ref, $actionlist->[$i+3], $token, $ops);
   return 4;
 }
 
 sub subst_getwpos_action {
 
-  my($subst_ref, undef, $actionlist, $token, $i) = @_;
+  my($subst_ref, undef, $actionlist, $token, $i, $ops) = @_;
 
-  subst_string($subst_ref, $actionlist->[$i+4], $token);
+  subst_string($subst_ref, $actionlist->[$i+4], $token, $ops);
   return 5;
 }
 
 sub subst_setwpos_action {
 
-  my($subst_ref, undef, $actionlist, $token, $i) = @_;
+  my($subst_ref, undef, $actionlist, $token, $i, $ops) = @_;
 
-  subst_string($subst_ref, $actionlist->[$i+1], $token);
-  subst_string($subst_ref, $actionlist->[$i+4], $token);
+  subst_string($subst_ref, $actionlist->[$i+1], $token, $ops);
+  subst_string($subst_ref, $actionlist->[$i+4], $token, $ops);
   return 5;
 }
 
 sub subst_call_action {
 
-  my($subst_ref, undef, $actionlist, $token, $i) = @_;
+  my($subst_ref, undef, $actionlist, $token, $i, $ops) = @_;
 
-  subst_string($subst_ref, @{$actionlist->[$i+3]}, $token);
+  subst_string($subst_ref, @{$actionlist->[$i+3]}, $token, $ops);
   return 4;
 }
 
 sub subst_lcall_action {
 
-  my($subst_ref, undef, $actionlist, $token, $i) = @_;
+  my($subst_ref, undef, $actionlist, $token, $i, $ops) = @_;
 
-  subst_string($subst_ref, @{$actionlist->[$i+3]}, $token);
+  subst_string($subst_ref, @{$actionlist->[$i+3]}, $token, $ops);
   return 5;
 }
 
 sub subst_if_action {
 
-  my(undef, $subst_orig_ref, $actionlist, $token, $i) = @_;
+  my(undef, $subst_orig_ref, $actionlist, $token, $i, $ops) = @_;
 
-  subst_actionlist($subst_orig_ref, $actionlist->[$i+2], $token);
-  subst_actionlist($subst_orig_ref, $actionlist->[$i+3], $token);
+  subst_actionlist($subst_orig_ref, $actionlist->[$i+2], $token, $ops);
+  subst_actionlist($subst_orig_ref, $actionlist->[$i+3], $token, $ops);
   return 4;
 }
 
 sub subst_while_action {
 
-  my(undef, $subst_orig_ref, $actionlist, $token, $i) = @_;
+  my(undef, $subst_orig_ref, $actionlist, $token, $i, $ops) = @_;
 
-  subst_actionlist($subst_orig_ref, $actionlist->[$i+2], $token);
+  subst_actionlist($subst_orig_ref, $actionlist->[$i+2], $token, $ops);
   return 3;
 }
 
@@ -8469,14 +8525,16 @@ sub subst_while_action {
 # Parameters: par1 - reference to the array of replacements
 #             par2 - reference to action list
 #             par3 - token that special variables start with
+#             par4 - reference to the hash of masking and quoting operations 
+#                    to process pattern match cache values (optional argument)
 # Action: action list par2 will be searched for special variables
 #         (like $1, $2, ..) that will be replaced with 1st, 2nd, .. 
 #         element from array par1 
 
 sub subst_actionlist {
 
-  my($subst_ref, $actionlist, $token) = @_;
-  my($subst, %subst_modified);
+  my($subst_ref, $actionlist, $token, $ops) = @_;
+  my($subst, %subst_modified, $ops2);
   my($i, $j);
 
   # mask %-signs in substitutions, in order to prevent incorrect
@@ -8490,6 +8548,13 @@ sub subst_actionlist {
     }
   }
 
+  # as the hash of masking and quoting operations may be used further in
+  # the function which called us, create a copy which we can safely modify
+
+  if (defined($ops)) { $ops2 = { %{$ops} }; } else { $ops2 = {}; }
+
+  $ops2->{"mask_percent"} = 1;
+
   # process the action list
 
   $i = 0;
@@ -8499,7 +8564,7 @@ sub subst_actionlist {
     $i += $actionsubstfunc[$actionlist->[$i]]->(\%subst_modified,
                                                 $subst_ref,
                                                 $actionlist,
-                                                $token, $i);
+                                                $token, $i, $ops2);
   }
 
 }
@@ -8862,7 +8927,7 @@ sub process_pair_rule {
 
   my($rule, $subst, $conffile) = @_;
   my($desc, $key, $time, $temppat, $pattern2, $desc2);
-  my($action, $action2, $context2, $sub, $act2copied);
+  my($action, $action2, $context2, $sub, $act2copied, $ops);
 
   $desc = $rule->{"Desc"};
   if (scalar(%{$subst}))  { subst_string($subst, $desc, '$'); }
@@ -8921,13 +8986,15 @@ sub process_pair_rule {
           if (defined($subst->{$sub}))  { $subst->{$sub} =~ s/\$/\$\$/g; }
         }
 
-        subst_string($subst, $desc2, '%');
+        $ops = { "mask_dollar" => 1 };
+
+        subst_string($subst, $desc2, '%', $ops);
 
         if (exists($rule->{"ActVolat2"})) {
-          subst_actionlist($subst, $action2, '%');
+          subst_actionlist($subst, $action2, '%', $ops);
         }
         if (exists($rule->{"ContVolat2"})) { 
-          subst_context($subst, $context2, '%'); 
+          subst_context($subst, $context2, '%', $ops); 
         } 
 
       } elsif ($rule->{"PatType2"} == PERLFUNC  ||
@@ -8941,13 +9008,15 @@ sub process_pair_rule {
           if (defined($subst->{$sub}))  { $subst->{$sub} =~ s/\$/\$\$/g; }
         }
 
-        subst_string($subst, $desc2, '%');
+        $ops = { "mask_dollar" => 1 };
+
+        subst_string($subst, $desc2, '%', $ops);
 
         if (exists($rule->{"ActVolat2"})) {
-          subst_actionlist($subst, $action2, '%');
+          subst_actionlist($subst, $action2, '%', $ops);
         }
         if (exists($rule->{"ContVolat2"})) { 
-          subst_context($subst, $context2, '%'); 
+          subst_context($subst, $context2, '%', $ops); 
         }
 
       } elsif ($rule->{"PatType2"} == SUBSTR  ||
@@ -9013,7 +9082,7 @@ sub process_pairwithwindow_rule {
 
   my($rule, $subst, $conffile) = @_;
   my($desc, $key, $time, $temppat, $pattern2, $desc2);
-  my($action, $action2, $context2, $sub, $act2copied);
+  my($action, $action2, $context2, $sub, $act2copied, $ops);
 
   $desc = $rule->{"Desc"};
   if (scalar(%{$subst}))  { subst_string($subst, $desc, '$'); }
@@ -9082,13 +9151,15 @@ sub process_pairwithwindow_rule {
           if (defined($subst->{$sub}))  { $subst->{$sub} =~ s/\$/\$\$/g; }
         }
 
-        subst_string($subst, $desc2, '%');
+        $ops = { "mask_dollar" => 1 };
+
+        subst_string($subst, $desc2, '%', $ops);
 
         if (exists($rule->{"ActVolat2"})) {
-          subst_actionlist($subst, $action2, '%');
+          subst_actionlist($subst, $action2, '%', $ops);
         }
         if (exists($rule->{"ContVolat2"})) {
-          subst_context($subst, $context2, '%');
+          subst_context($subst, $context2, '%', $ops);
         }
 
       } elsif ($rule->{"PatType2"} == PERLFUNC  ||
@@ -9102,13 +9173,15 @@ sub process_pairwithwindow_rule {
           if (defined($subst->{$sub}))  { $subst->{$sub} =~ s/\$/\$\$/g; }
         }
 
-        subst_string($subst, $desc2, '%');
+        $ops = { "mask_dollar" => 1 };
+
+        subst_string($subst, $desc2, '%', $ops);
 
         if (exists($rule->{"ActVolat2"})) {
-          subst_actionlist($subst, $action2, '%');
+          subst_actionlist($subst, $action2, '%', $ops);
         }
         if (exists($rule->{"ContVolat2"})) {
-          subst_context($subst, $context2, '%');
+          subst_context($subst, $context2, '%', $ops);
         }
 
       } elsif ($rule->{"PatType2"} == SUBSTR  ||
@@ -11252,15 +11325,12 @@ sub dump_data {
     $dfilename = $dumpfile; 
   }
 
-  # verify that dumpfile does not exist and open it
+  # verify that dumpfile does not exist (O_EXCL) and open it (note that
+  # filehandle from sysopen() is suitable for buffered IO with 'print')
 
-  if (-e $dfilename) {
-    log_msg(LOG_WARN, "Can't write to dumpfile: $dfilename exists");
-    return;
-  }
-
-  if (!open($dhandle, ">$dfilename")) {
-    log_msg(LOG_ERR, "Can't open dumpfile $dfilename ($!)");
+  while (!sysopen($dhandle, $dfilename, O_WRONLY | O_CREAT | O_EXCL)) {
+    if ($! == EINTR)  { next; }
+    log_msg(LOG_ERR, "Can't open dumpfile $dfilename for writing ($!)");
     return;
   }
 
@@ -11888,15 +11958,12 @@ sub dump_data_json {
     $dfilename = $dumpfile; 
   }
 
-  # verify that dumpfile does not exist and open it
+  # verify that dumpfile does not exist (O_EXCL) and open it (note that
+  # filehandle from sysopen() is suitable for buffered IO with 'print')
 
-  if (-e $dfilename) {
-    log_msg(LOG_WARN, "Can't write to dumpfile: $dfilename exists");
-    return;
-  }
-
-  if (!open($dhandle, ">$dfilename")) {
-    log_msg(LOG_ERR, "Can't open dumpfile $dfilename ($!)");
+  while (!sysopen($dhandle, $dfilename, O_WRONLY | O_CREAT | O_EXCL)) {
+    if ($! == EINTR)  { next; }
+    log_msg(LOG_ERR, "Can't open dumpfile $dfilename for writing ($!)");
     return;
   }
 
@@ -13335,11 +13402,13 @@ sub check_signals {
 
     if ($childterm)  { child_cleanup(); }
 
-    # clear correlation operations, contexts and action list variables
+    # clear correlation operations, contexts, action list variables,
+    # and pattern match cache
 
     %corr_list = ();
     %context_list = (); 
     %variables = ();
+    %pmatch_cache = ();
 
     # clear pending events
 
@@ -13408,6 +13477,10 @@ sub check_signals {
     # close all output files and sockets
 
     close_outputs();
+
+    # clear pattern match cache
+
+    %pmatch_cache = ();
 
     # close the logfile and connection to the system logger
 
@@ -13547,6 +13620,9 @@ sub check_signals {
     # final shutdown procedures
 
     if ($childterm)  { child_cleanup(); }
+
+    if (defined($pidfile))  { remove_pidfile($pidfile); }
+
     exit(0);
 
   }
@@ -13573,7 +13649,7 @@ sub override_sigint {
   # process has no controlling terminal, and override SIGINT
 
   $tty = POSIX::ctermid();
-  if (!open($fh, $tty))  { return 1; }
+  if (!open($fh, "<", $tty))  { return 1; }
 
   # get group ID of the current process, and the group ID of the foreground 
   # process at the controlling terminal; if the ID's are different, current
@@ -13786,20 +13862,89 @@ sub daemonize {
 }
 
 
-# Parameters: -
-# Action: create the pid file for the process
+# Parameters: par1 - name of the pid file
+# Action: create the pid file for the process. On Unix platforms, using 
+#         sysopen() with O_NOFOLLOW flag allows to implement an atomic 
+#         check for the presence of symlink when the pid file is opened. 
+#         However, as O_NOFOLLOW flag is not defined on Win32 platforms (even 
+#         though newer Win32 platforms support symlinks), non-atomic check 
+#         with '-l' has been used as a backup measure. Although this check 
+#         is not perfect, pid files should be kept in protected directories 
+#         on well-configured systems, which untrusted users can not modify.
 
 sub create_pidfile {
 
   my($file) = $_[0];
-  my($fh);
+  my($fh, $flags, $nofollow);
 
-  if (open($fh, ">$file")) {
-    print $fh "$$\n";
-    close($fh);
-  } else {
+  # set the flags for opening the pid file (Fcntl exports O_NOFOLLOW on all 
+  # platforms and O_NOFOLLOW() dies if platform does not support O_NOFOLLOW)
+
+  $flags = O_WRONLY | O_CREAT | O_TRUNC;
+
+  $nofollow = eval { Fcntl::O_NOFOLLOW() };
+
+  if (defined($nofollow)) {
+    $flags |= $nofollow;
+  } elsif (-l $file) {
+    log_msg(LOG_CRIT, "Can't write to pidfile $file (symbolic link), exiting!");
+    exit(1);
+  }
+
+  while (!sysopen($fh, $file, $flags)) {
+    if ($! == EINTR)  { next; }
     log_msg(LOG_CRIT, "Can't open pidfile $file for writing ($!), exiting!");
     exit(1);
+  }
+
+  # filehandle from sysopen() is suitable for buffered IO with 'print'
+
+  print $fh "$$\n";
+  close($fh);
+
+}
+
+
+# Parameters: par1 - name of the pid file
+# Action: remove the pid file of the process with some simple file data checks.
+#         Although the file may be modified after the checks, they offer some
+#         protection against removing the file no longer owned by this process.
+
+sub remove_pidfile {
+
+  my($file) = $_[0];
+  my($fh, $line);
+
+  if (!open($fh, "<", $file)) {
+    log_msg(LOG_WARN, 
+            "Can't open pidfile $file for PID check before removal ($!)");
+    return;
+  }   
+
+  $line = <$fh>;
+
+  # If reading the line returned undef, file is empty or read had an IO error.
+  # If reading was successful and subsequent eof() did not indicate EOF, there 
+  # is unexpected data after the first line or eof() had an IO error.
+
+  if (!defined($line) || !eof($fh)) {
+    log_msg(LOG_WARN, "Can't remove pidfile $file (file corrupt)");
+    return;
+  }
+
+  close($fh);
+
+  chomp($line);
+
+  if ($line ne $$) {
+    log_msg(LOG_WARN, "Can't remove pidfile $file (unexpected PID '$line')");
+    return;
+  }
+
+  # if pidfile is a symlink, unlink() removes the symlink without following it
+
+  if (!unlink($file)) {
+    log_msg(LOG_WARN, "Can't remove pidfile $file ($!)");
   }
 
 }
@@ -14076,7 +14221,7 @@ sub read_options {
 
   if (exists($ENV{"SECRC"})) {
 
-    if (open($fh, $ENV{"SECRC"})) {
+    if (open($fh, "<", $ENV{"SECRC"})) {
 
       while (<$fh>) {
         if (/^\s*(.*\S)/) { 
@@ -14392,7 +14537,9 @@ sub main_loop {
         }
       }
 
-      # clear pattern match cache
+      # clear pattern match cache (doing it immediately before a new line
+      # is processed allows to see the cache content for the last processed
+      # line in the dump file)
 
       %pmatch_cache = ();
 
@@ -14431,6 +14578,9 @@ sub main_loop {
         }
 
         if ($childterm)  { child_cleanup(); }
+
+        if (defined($pidfile))  { remove_pidfile($pidfile); }
+
         exit(0); 
 
       }

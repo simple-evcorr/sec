@@ -1,3 +1,20 @@
+--- version 2.9.5
+
+* starting from this version, dump file creation routine atomically
+  checks that the file does not exist when opening it for writing.
+
+* starting from this version, pid file is removed on exit after checking
+  that it still belongs to the current process. In addition, pid file
+  creation routine checks that the pid file is not a symlink.
+
+* starting from this version, Perl's three-argument open() is used to open 
+  the resource file and files specified as command line arguments. This 
+  prevents file names beginning with | from being interpreted as commands.
+
+* fixed a bug where special characters in $:{cacheentry:varname} match 
+  variable values were not masked and quoted.
+
+
 --- version 2.9.4
 
 * added support for 'trim' action.
